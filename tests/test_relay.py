@@ -98,158 +98,39 @@ class RelayTests(unittest.TestCase):
                 for runner in json.loads(outputs["matrix"])["include"]:
                     self.assertEqual(runner["repository"], repository)
                     self.assertEqual(runner["checkout_secret"], secret)
+                    self.assertFalse(runner["skip_live_e2e"])
 
 
-    def test_dcr_lightweight_renovate_only_allows_safe_dependency_ranges(self):
+    def test_dcr_live_skip_requires_renovate_and_exact_same_repository_snapshot(self):
         source = relay.SOURCES["dcr"]
-        number = 115
         item = self.item
-
-        def files(name="lucide-react", old="^1.77.0", new="^1.78.0"):
-            return [
-                {
-                    "filename": "package.json", "status": "modified",
-                    "additions": 1, "deletions": 1,
-                    "patch": f'@@ -1 +1 @@\n-    "{name}": "{old}",\n+    "{name}": "{new}",',
-                },
-                {
-                    "filename": "bun.lock", "status": "modified",
-                    "additions": 2, "deletions": 2,
-                    "patch": (
-                        f'@@ -1 +1 @@\n-    "{name}": "{old}",\n+    "{name}": "{new}",\n'
-                        f'@@ -2 +2 @@\n-    "{name}": ["{name}@{old.lstrip("^")}", "", {{}}],\n'
-                        f'+    "{name}": ["{name}@{new.lstrip("^")}", "", {{}}],'
-                    ),
-                },
-            ]
-
         pr = {
             "user": {"login": "renovate[bot]"},
             "head": {"sha": item["head"], "repo": {"full_name": source["repository"]}},
             "base": {"sha": item["base"]},
-            "changed_files": 2,
         }
-        with patch("scripts.relay.pull", return_value=pr) as get_pr, \
-                patch("scripts.relay.source_api") as api:
-            for name in ("lucide-react", "@types/react", "@types/react-dom", "@types/bun"):
-                with self.subTest(allowed=name):
-                    api.return_value = files(name=name)
-                    self.assertTrue(relay.dcr_lightweight_renovate(source, number, item))
-
-            for name, old, new in (
-                ("preact", "^11.2.0", "^11.3.0"),
-                ("lucide-react", "^1.77.0", "^2.0.0"),
-                ("lucide-react", "^1.77.0", "^1.77.0"),
+        with patch("scripts.relay.pull", return_value=pr) as get_pr:
+            self.assertTrue(relay.dcr_skip_live_renovate(source, 115, item))
+            for changed in (
+                {"user": {"login": "someone"}},
+                {"head": {**pr["head"], "sha": "d" * 40}},
+                {"head": {**pr["head"], "repo": {"full_name": "other/fork"}}},
+                {"base": {"sha": "d" * 40}},
             ):
-                with self.subTest(rejected=name, new=new):
-                    api.return_value = files(name=name, old=old, new=new)
-                    self.assertFalse(relay.dcr_lightweight_renovate(source, number, item))
+                with self.subTest(changed=changed):
+                    get_pr.return_value = {**pr, **changed}
+                    self.assertFalse(relay.dcr_skip_live_renovate(source, 115, item))
 
-            for name, old, new in (("shadcn", "^4.23.0", "^4.23.1"),
-                                   ("vite", "^8.3.8", "^8.4.0")):
-                with self.subTest(transitive=name):
-                    changed = files(name=name, old=old, new=new)
-                    lock = changed[1]
-                    lock["patch"] += ('\n@@ -3 +3,2 @@\n-    "transitive": ["transitive@1.0.0", "", {}],\n'
-                                      '+    "transitive": ["transitive@1.1.0", "", {}],\n'
-                                      '+    "new-transitive": ["new-transitive@2.0.0", "", {}],\n+')
-                    lock["additions"] += 3
-                    lock["deletions"] += 1
-                    api.return_value = changed
-                    self.assertTrue(relay.dcr_lightweight_renovate(source, number, item))
-                    lock["additions"] += 1
-                    self.assertFalse(relay.dcr_lightweight_renovate(source, number, item))
-                    lock["patch"] += '\n+    "unrelated": "^9.0.0",'
-                    self.assertFalse(relay.dcr_lightweight_renovate(source, number, item))
-                    api.return_value = files(name=name, old=old, new="^99.0.0")
-                    self.assertFalse(relay.dcr_lightweight_renovate(source, number, item))
-
-            additional_code = files()
-            additional_code.append({"filename": "src/entry.ts", "status": "added"})
-            api.return_value = additional_code
-            self.assertFalse(relay.dcr_lightweight_renovate(source, number, item))
-
-            suspicious_manifest = files()
-            suspicious_manifest[0]["additions"] = 2
-            api.return_value = suspicious_manifest
-            self.assertFalse(relay.dcr_lightweight_renovate(source, number, item))
-
-            missing_lock_diff = files()
-            missing_lock_diff[1].pop("patch")
-            api.return_value = missing_lock_diff
-            self.assertFalse(relay.dcr_lightweight_renovate(source, number, item))
-
-            api.reset_mock()
-            get_pr.return_value = {**pr, "user": {"login": "someone"}}
-            self.assertFalse(relay.dcr_lightweight_renovate(source, number, item))
-            api.assert_not_called()
-
-
-    def test_dcr_kotlin_compiler_version_only_renovate_skips_e2e(self):
-        source = relay.SOURCES["dcr"]
-        item = self.item
-        pr = {
-            "user": {"login": "renovate[bot]"},
-            "head": {"sha": item["head"], "repo": {"full_name": source["repository"]}},
-            "base": {"sha": item["base"]},
-            "changed_files": 1,
-        }
-
-        def plugin_change(old, new):
-            return [{
-                "filename": "kotlin/build.gradle.kts", "status": "modified",
-                "additions": 1, "deletions": 1,
-                "patch": (
-                    f'@@ -2 +2 @@\n-    kotlin("multiplatform") version "{old}"\n'
-                    f'+    kotlin("multiplatform") version "{new}"'
-                ),
-            }]
-
-        with patch("scripts.relay.pull", return_value=pr), \
-                patch("scripts.relay.source_api") as api:
-            for old, new in (("2.4.21", "2.4.22"), ("2.4.21", "2.5.0")):
-                with self.subTest(allowed=new):
-                    api.return_value = plugin_change(old, new)
-                    self.assertTrue(relay.dcr_lightweight_renovate(source, 121, item))
-
-            for old, new in (("2.4.21", "3.0.0"), ("2.4.21", "2.4.20"),
-                             ("2.4.21", "2.4.21"), ("2.4.21", "2.6.0-RC1")):
-                with self.subTest(rejected=new):
-                    api.return_value = plugin_change(old, new)
-                    self.assertFalse(relay.dcr_lightweight_renovate(source, 121, item))
-
-            other_change = plugin_change("2.4.21", "2.4.22")
-            other_change[0]["patch"] = (
-                '@@ -2 +2 @@\n-    id("some-plugin") version "1.0.0"\n'
-                '+    id("some-plugin") version "1.1.0"'
-            )
-            api.return_value = other_change
-            self.assertFalse(relay.dcr_lightweight_renovate(source, 121, item))
-
-            extra_line = plugin_change("2.4.21", "2.4.22")
-            extra_line[0]["additions"] = 2
-            api.return_value = extra_line
-            self.assertFalse(relay.dcr_lightweight_renovate(source, 121, item))
-
-            missing_patch = plugin_change("2.4.21", "2.4.22")
-            missing_patch[0].pop("patch")
-            api.return_value = missing_patch
-            self.assertFalse(relay.dcr_lightweight_renovate(source, 121, item))
-
-            api.return_value = plugin_change("2.4.21", "2.4.22") + [{
-                "filename": "kotlin/src/jsMain/kotlin/Example.kt",
-                "status": "modified",
-                "additions": 1, "deletions": 1,
-            }]
-            self.assertFalse(relay.dcr_lightweight_renovate(source, 121, item))
-
-    def test_dcr_lightweight_ci_skips_only_browser_e2e(self):
+    def test_dcr_renovate_ci_skips_only_external_live_e2e(self):
         workflow = Path(".github/workflows/ci-relay.yml").read_text(encoding="utf-8")
         verify = workflow.split("\n  verify:\n", 1)[1].split("\n  finish:\n", 1)[0]
-        self.assertIn("name: DCR-Kotlin Kotlin, WXT, and unit checks\n        if: matrix.profile == 'dcr'", verify)
+        self.assertIn("name: DCR-Kotlin Kotlin, WXT, and unit checks\n        if: matrix.profile == 'dcr'\n", verify)
         self.assertIn("bun run test", verify)
         self.assertIn("bun run build:firefox", verify)
-        self.assertIn("name: DCR-Kotlin Chromium and Firefox E2E\n        if: matrix.profile == 'dcr' && !matrix.skip_e2e", verify)
+        self.assertIn("name: DCR-Kotlin Chromium and Firefox E2E\n        if: matrix.profile == 'dcr'\n", verify)
+        self.assertIn('bunx playwright test --project="$browser"', verify)
+        self.assertIn("name: DCR-Kotlin external live E2E\n        if: matrix.profile == 'dcr' && !matrix.skip_live_e2e\n", verify)
+        self.assertIn("bunx playwright test e2e/live/dcinside.spec.ts --project=live", verify)
 
     def test_dcr_release_uses_existing_ci_token_only_for_publishing(self):
         workflow = Path(".github/workflows/ci-relay.yml").read_text(encoding="utf-8")
