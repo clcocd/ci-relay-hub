@@ -259,7 +259,7 @@ jobs:
           done
 
       - name: DCR-Kotlin Chromium and Firefox E2E
-        if: matrix.profile == 'dcr' && !matrix.skip_e2e
+        if: matrix.profile == 'dcr'
         shell: bash
         working-directory: source
         run: |
@@ -281,7 +281,11 @@ jobs:
             fi
           done
           bunx playwright test e2e/preview.spec.ts --project=firefox --grep "받는 중에 넘기거나 닫아 끊은 요청은 콘솔에 오류를 남기지 않는다"
-          bunx playwright test e2e/live/dcinside.spec.ts --project=live --workers=1
+
+      - name: DCR-Kotlin external live E2E
+        if: matrix.profile == 'dcr' && !matrix.skip_live_e2e
+        working-directory: source
+        run: bunx playwright test e2e/live/dcinside.spec.ts --project=live --workers=1
 
   finish:
     needs: [prepare, verify]
